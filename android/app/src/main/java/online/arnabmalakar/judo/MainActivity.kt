@@ -17,18 +17,27 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Build
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.JavascriptInterface
 import android.widget.Toast
 import android.widget.FrameLayout
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -55,7 +64,6 @@ import java.io.File
 import java.io.BufferedInputStream
 import java.io.FileOutputStream
 import java.security.SecureRandom
-import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private lateinit var webView: WebView
@@ -64,7 +72,12 @@ class MainActivity : ComponentActivity() {
     private var shareRoom: Room? = null
     private var classroomSocket: Socket? = null
     private var pendingCapture: Intent? = null
-    private var pendingWebPermission: PermissionRequest? = null
+    private val queuedWebPermissions = ArrayDeque<PermissionRequest>()
+    private var activeWebPermission: PermissionRequest? = null
+    private var askingForWebPermissions = false
+    private lateinit var pageProgress: ProgressBar
+    private lateinit var offlinePanel: LinearLayout
+    private var failedPage: String? = null
     private var pendingFileChooser: ValueCallback<Array<Uri>>? = null
     private var isPublishingScreen = false
     private var isStoppingScreenShare = false
@@ -72,16 +85,19 @@ class MainActivity : ComponentActivity() {
     private val keepAliveStarted = AtomicBoolean(false)
     private var meetingActiveRequested = false
     private var meetingTitle = "Live class"
-    private var notificationPermissionRequestPending = false
+    private var meetingSessionToken: String? = null
     private var updateInProgress = false
     private var pendingUpdateInstall: File? = null
 
     private data class AppUpdate(val versionCode: Int, val versionName: String, val apkUrl: String, val releaseNotes: String)
 
-    private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        notificationPermissionRequestPending = false
-        if (meetingActiveRequested) startMeetingKeepAlive()
+    private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        updatePreferences.edit().putBoolean(UPDATE_ALERTS_ENABLED, granted).apply()
+        if (granted) checkForAppUpdate()
+        else Toast.makeText(this, "Update notifications are off.", Toast.LENGTH_SHORT).show()
     }
+    private val updatePreferences get() = getSharedPreferences(UPDATE_PREFERENCES, MODE_PRIVATE)
+
     private var pendingAudioOutput: String? = null
 
     private val screenCaptureLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -96,17 +112,35 @@ class MainActivity : ComponentActivity() {
         connectAndPublish(request, data)
     }
 
-    private val webPermissionsLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-        val request = pendingWebPermission ?: return@registerForActivityResult
-        pendingWebPermission = null
-        val resources = request.resources.filter { resource ->
-            when (resource) {
-                PermissionRequest.RESOURCE_VIDEO_CAPTURE -> grants[Manifest.permission.CAMERA] == true || hasPermission(Manifest.permission.CAMERA)
-                PermissionRequest.RESOURCE_AUDIO_CAPTURE -> grants[Manifest.permission.RECORD_AUDIO] == true || hasPermission(Manifest.permission.RECORD_AUDIO)
-                else -> false
+    private val webPermissionsLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val request = activeWebPermission
+        activeWebPermission = null
+        askingForWebPermissions = false
+        if (request != null) {
+            if (request.resources.all { resource -> mediaPermission(resource)?.let(::hasPermission) == true }) {
+                request.grant(request.resources)
+            } else request.deny()
+        }
+        requestNextWebPermission()
+    }
+
+    private fun mediaPermission(resource: String): String? = when (resource) {
+        PermissionRequest.RESOURCE_VIDEO_CAPTURE -> Manifest.permission.CAMERA
+        PermissionRequest.RESOURCE_AUDIO_CAPTURE -> Manifest.permission.RECORD_AUDIO
+        else -> null
+    }
+
+    private fun requestNextWebPermission() {
+        while (!askingForWebPermissions && queuedWebPermissions.isNotEmpty()) {
+            val request = queuedWebPermissions.removeFirst()
+            val missing = request.resources.mapNotNull(::mediaPermission).distinct().filterNot(::hasPermission)
+            if (missing.isEmpty()) request.grant(request.resources)
+            else {
+                activeWebPermission = request
+                askingForWebPermissions = true
+                webPermissionsLauncher.launch(missing.toTypedArray())
             }
         }
-        if (resources.size == request.resources.size) request.grant(resources.toTypedArray()) else request.deny()
     }
 
     private val fileChooserLauncher = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
@@ -149,16 +183,33 @@ class MainActivity : ComponentActivity() {
             webViewClient = JudoWebViewClient()
             webChromeClient = JudoWebChromeClient()
         }
+        pageProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+        }
+        offlinePanel = createOfflinePanel()
+        val content = FrameLayout(this).apply {
+            addView(webView)
+            addView(pageProgress, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4), Gravity.TOP))
+            addView(offlinePanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
         appContainer = FrameLayout(this).apply {
             setBackgroundColor(android.graphics.Color.rgb(251, 251, 251))
-            addView(webView)
+            addView(content, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
         setContentView(appContainer)
         ViewCompat.setOnApplyWindowInsetsListener(appContainer) { _, windowInsets ->
-            val safeInsets = windowInsets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
-            )
+            val safe = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
             val keyboardVisible = windowInsets.isVisible(WindowInsetsCompat.Type.ime())
+            val bottom = maxOf(safe.bottom, ime.bottom)
+            val params = content.layoutParams as FrameLayout.LayoutParams
+            if (params.leftMargin != safe.left || params.topMargin != safe.top ||
+                params.rightMargin != safe.right || params.bottomMargin != bottom
+            ) {
+                params.setMargins(safe.left, safe.top, safe.right, bottom)
+                content.layoutParams = params
+            }
             if (lastKeyboardVisibility != keyboardVisible) {
                 lastKeyboardVisibility = keyboardVisible
                 webView.evaluateJavascript(
@@ -166,32 +217,122 @@ class MainActivity : ComponentActivity() {
                     null
                 )
             }
-            val extraTopGap = (10 * resources.displayMetrics.density).roundToInt()
-            val params = webView.layoutParams as FrameLayout.LayoutParams
-            params.setMargins(safeInsets.left, safeInsets.top + extraTopGap, safeInsets.right, safeInsets.bottom)
-            webView.layoutParams = params
             WindowInsetsCompat.CONSUMED
         }
         ViewCompat.requestApplyInsets(appContainer)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (offlinePanel.visibility == View.VISIBLE) {
+                    goBackOrFinish()
+                    return
+                }
+                if (lastKeyboardVisibility == true) {
+                    webView.evaluateJavascript("document.activeElement?.blur()", null)
+                    return
+                }
+                webView.evaluateJavascript(
+                    """
+                    (() => {
+                        const dialog = document.querySelector('dialog[open]');
+                        if (dialog) {
+                            dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+                            return true;
+                        }
+                        return !window.dispatchEvent(new Event('judo-back', { cancelable: true }));
+                    })()
+                    """.trimIndent()
+                ) { handled -> if (handled != "true" && !isFinishing) goBackOrFinish() }
+            }
+        })
         android.webkit.CookieManager.getInstance().setAcceptCookie(true)
         android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
         handleShareDeepLink(intent)
-        if (savedInstanceState == null) webView.loadUrl(webAppLinkUrl(intent) ?: HOME_URL)
-        else webView.restoreState(savedInstanceState)
-        requestNotificationPermissionAtStartup()
-        checkForAppUpdate()
+        if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) {
+            webView.loadUrl(webAppLinkUrl(intent) ?: HOME_URL)
+        }
+        if (intent.action == ACTION_CHECK_UPDATE && savedInstanceState == null) {
+            intent.action = null
+            checkForAppUpdate(manual = true)
+        } else if (updatePreferences.getBoolean(UPDATE_ALERTS_ENABLED, false)) checkForAppUpdate()
     }
 
-    private fun requestNotificationPermissionAtStartup() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        if (hasPermission(Manifest.permission.POST_NOTIFICATIONS)) return
+    private fun dp(value: Int): Int = (resources.displayMetrics.density * value + 0.5f).toInt()
 
-        val preferences = getSharedPreferences(NOTIFICATION_PREFERENCES, MODE_PRIVATE)
-        if (preferences.getBoolean(NOTIFICATION_PERMISSION_ASKED, false)) return
+    private fun createOfflinePanel() = LinearLayout(this).apply {
+        val nightMode = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val foreground = if (nightMode) android.graphics.Color.WHITE else android.graphics.Color.BLACK
+        setBackgroundColor(if (nightMode) android.graphics.Color.rgb(20, 20, 20) else android.graphics.Color.WHITE)
+        visibility = View.GONE
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        setPadding(dp(24), dp(16), dp(24), dp(16))
+        addView(TextView(context).apply {
+            text = getString(R.string.classroom_unavailable)
+            textSize = 22f
+            gravity = Gravity.CENTER
+            setTextColor(foreground)
+            ViewCompat.setAccessibilityHeading(this, true)
+        })
+        addView(TextView(context).apply {
+            text = getString(R.string.classroom_retry_hint)
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setTextColor(foreground)
+            setPadding(0, dp(8), 0, dp(8))
+        })
+        addView(Button(context).apply {
+            setText(R.string.classroom_retry)
+            minimumHeight = dp(48)
+            setOnClickListener { webView.loadUrl(failedPage ?: HOME_URL) }
+        })
+    }
 
-        preferences.edit().putBoolean(NOTIFICATION_PERMISSION_ASKED, true).apply()
-        notificationPermissionRequestPending = true
-        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    private fun showPageFailure(url: String) {
+        failedPage = url
+        pageProgress.visibility = View.GONE
+        offlinePanel.visibility = View.VISIBLE
+        webView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        offlinePanel.announceForAccessibility(getString(R.string.classroom_unavailable))
+    }
+
+    private fun goBackOrFinish() {
+        if (webView.canGoBack()) webView.goBack() else finish()
+    }
+
+    private fun showAppSettings() {
+        val alertsEnabled = updatePreferences.getBoolean(UPDATE_ALERTS_ENABLED, false) &&
+            NotificationManagerCompat.from(this).areNotificationsEnabled()
+        val alertAction = if (alertsEnabled) "Turn off update notifications" else "Turn on update notifications"
+        AlertDialog.Builder(this)
+            .setTitle("Judo settings")
+            .setItems(arrayOf("Check for updates", alertAction)) { _, which ->
+                if (which == 0) checkForAppUpdate(manual = true)
+                else setUpdateAlerts(!alertsEnabled)
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun setUpdateAlerts(enabled: Boolean) {
+        if (!enabled) {
+            updatePreferences.edit().putBoolean(UPDATE_ALERTS_ENABLED, false).apply()
+            NotificationManagerCompat.from(this).cancel(UPDATE_NOTIFICATION_ID)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
+            if (!updatePreferences.getBoolean(UPDATE_PERMISSION_ASKED, false) ||
+                shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+            ) {
+                updatePreferences.edit().putBoolean(UPDATE_PERMISSION_ASKED, true).apply()
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        updatePreferences.edit().putBoolean(UPDATE_ALERTS_ENABLED, true).apply()
+        if (NotificationManagerCompat.from(this).areNotificationsEnabled()) checkForAppUpdate()
+        else startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName))
     }
 
     private fun createNotificationChannels() {
@@ -206,15 +347,17 @@ class MainActivity : ComponentActivity() {
 
     private fun showUpdateNotification(update: AppUpdate) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasPermission(Manifest.permission.POST_NOTIFICATIONS)) return
-        val preferences = getSharedPreferences(UPDATE_PREFERENCES, MODE_PRIVATE)
-        if (preferences.getInt(NOTIFIED_VERSION, 0) == update.versionCode) return
+        if (!updatePreferences.getBoolean(UPDATE_ALERTS_ENABLED, false) ||
+            !NotificationManagerCompat.from(this).areNotificationsEnabled()) return
+        if (updatePreferences.getInt(NOTIFIED_VERSION, 0) == update.versionCode) return
         val openApp = PendingIntent.getActivity(
             this,
             UPDATE_NOTIFICATION_ID,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            Intent(this, MainActivity::class.java).setAction(ACTION_CHECK_UPDATE)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val details = "Version ${update.versionName} is ready to install.${if (update.releaseNotes.isNotBlank()) " ${update.releaseNotes}" else ""}"
+        val details = "Version ${update.versionName} is available.${if (update.releaseNotes.isNotBlank()) " ${update.releaseNotes}" else ""}"
         val notification = NotificationCompat.Builder(this, UPDATE_NOTIFICATION_CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_judo)
             .setContentTitle("Judo update available")
@@ -225,54 +368,85 @@ class MainActivity : ComponentActivity() {
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
         NotificationManagerCompat.from(this).notify(UPDATE_NOTIFICATION_ID, notification)
-        preferences.edit().putInt(NOTIFIED_VERSION, update.versionCode).apply()
+        updatePreferences.edit().putInt(NOTIFIED_VERSION, update.versionCode).apply()
     }
 
-    private fun checkForAppUpdate() {
+    private fun checkForAppUpdate(manual: Boolean = false) {
+        if (updateInProgress) {
+            if (manual) Toast.makeText(this, "An update check or download is already in progress.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        updateInProgress = true
         lifecycleScope.launch {
-            val update = withContext(Dispatchers.IO) {
-                runCatching {
-                    val connection = (URL(UPDATE_INFO_URL).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 8_000
-                        readTimeout = 8_000
-                        instanceFollowRedirects = false
-                    }
-                    try {
-                        if (connection.responseCode !in 200..299) return@runCatching null
-                        val body = connection.inputStream.bufferedReader().use { it.readText() }
-                        JSONObject(body).let {
-                            AppUpdate(it.getInt("versionCode"), it.getString("versionName"), it.getString("apkUrl"), it.optString("releaseNotes"))
-                        }
-                    } finally { connection.disconnect() }
-                }.getOrNull()
-            } ?: return@launch
-            val currentVersion = installedVersionCode()
-            if (update.versionCode <= currentVersion) return@launch
-            val preferences = getSharedPreferences(UPDATE_PREFERENCES, MODE_PRIVATE)
-            if (preferences.getInt(DOWNLOADED_VERSION, 0) == update.versionCode) {
-                val cachedApk = File(cacheDir, "judo-update-${update.versionCode}.apk")
-                if (cachedApk.isFile) {
-                    installUpdate(cachedApk)
+            try {
+                val update = withContext(Dispatchers.IO) { readAppUpdate() }
+                if (update == null) {
+                    if (manual) Toast.makeText(this@MainActivity, "Could not check for updates. Try again later.", Toast.LENGTH_LONG).show()
                     return@launch
                 }
+                if (update.versionCode <= installedVersionCode()) {
+                    if (manual) Toast.makeText(this@MainActivity, "Judo is up to date.", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                if (manual) showUpdateDialog(update)
+                else if (updatePreferences.getInt(DEFERRED_VERSION, 0) != update.versionCode) showUpdateNotification(update)
+            } finally {
+                updateInProgress = false
             }
-            showUpdateNotification(update)
-            if (updateInProgress) return@launch
-            updateInProgress = true
-            Toast.makeText(this@MainActivity, "Downloading Judo ${update.versionName}…", Toast.LENGTH_LONG).show()
-            val apk = withContext(Dispatchers.IO) { downloadAndVerifyUpdate(update) }
-            updateInProgress = false
-            if (apk == null) {
-                Toast.makeText(this@MainActivity, "Could not download a valid Judo update. Please try again when connected to the internet.", Toast.LENGTH_LONG).show()
-                return@launch
+        }
+    }
+
+    private fun readAppUpdate(): AppUpdate? = runCatching {
+        val connection = (URL(UPDATE_INFO_URL).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 8_000
+            readTimeout = 8_000
+            instanceFollowRedirects = false
+        }
+        try {
+            if (connection.responseCode !in 200..299) return@runCatching null
+            connection.inputStream.bufferedReader().use {
+                val json = JSONObject(it.readText())
+                AppUpdate(json.getInt("versionCode"), json.getString("versionName"), json.getString("apkUrl"), json.optString("releaseNotes"))
             }
-            preferences.edit().putInt(DOWNLOADED_VERSION, update.versionCode).apply()
-            AlertDialog.Builder(this@MainActivity)
-                .setTitle("Judo ${update.versionName} is ready")
-                .setMessage("The update has downloaded.${if (update.releaseNotes.isNotBlank()) "\n\n${update.releaseNotes}" else ""}\n\nAndroid will ask you to confirm the installation.")
-                .setPositiveButton("Install update") { _, _ -> installUpdate(apk) }
-                .setNegativeButton("Install later", null)
-                .show()
+        } finally { connection.disconnect() }
+    }.getOrNull()
+
+    private fun showUpdateDialog(update: AppUpdate) {
+        val cachedApk = File(cacheDir, "judo-update-${update.versionCode}.apk").takeIf {
+            updatePreferences.getInt(DOWNLOADED_VERSION, 0) == update.versionCode && it.isFile
+        }
+        val releaseNotes = if (update.releaseNotes.isBlank()) "" else "\n\n${update.releaseNotes}"
+        val defer = {
+            updatePreferences.edit().putInt(DEFERRED_VERSION, update.versionCode).apply()
+            NotificationManagerCompat.from(this).cancel(UPDATE_NOTIFICATION_ID)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Judo ${update.versionName} is available")
+            .setMessage("Android will ask you to confirm the installation.$releaseNotes")
+            .setPositiveButton(if (cachedApk == null) "Download update" else "Install update") { _, _ ->
+                if (cachedApk == null) downloadUpdate(update) else installUpdate(cachedApk)
+            }
+            .setNegativeButton("Install later") { _, _ -> defer() }
+            .setOnCancelListener { defer() }
+            .show()
+    }
+
+    private fun downloadUpdate(update: AppUpdate) {
+        if (updateInProgress) return
+        updateInProgress = true
+        Toast.makeText(this, "Downloading Judo ${update.versionName}…", Toast.LENGTH_LONG).show()
+        lifecycleScope.launch {
+            try {
+                val apk = withContext(Dispatchers.IO) { downloadAndVerifyUpdate(update) }
+                if (apk == null) {
+                    Toast.makeText(this@MainActivity, "Could not download a valid Judo update. Try again later.", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                updatePreferences.edit().putInt(DOWNLOADED_VERSION, update.versionCode).apply()
+                showUpdateDialog(update)
+            } finally {
+                updateInProgress = false
+            }
         }
     }
 
@@ -342,7 +516,27 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         val appLink = webAppLinkUrl(intent)
-        if (appLink != null) webView.loadUrl(appLink) else handleShareDeepLink(intent)
+        if (intent.action == ACTION_CHECK_UPDATE) {
+            intent.action = null
+            checkForAppUpdate(manual = true)
+        } else if (appLink != null) openIncomingLink(appLink)
+        else handleShareDeepLink(intent)
+    }
+
+    private fun openIncomingLink(url: String) {
+        if (!meetingActiveRequested) {
+            webView.loadUrl(url)
+            return
+        }
+        val incomingCode = Uri.parse(url).getQueryParameter("room")
+        val currentCode = webView.url?.let { Uri.parse(it).getQueryParameter("room") }
+        if (incomingCode.equals(currentCode, ignoreCase = true)) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.open_invite_title)
+            .setMessage(R.string.open_invite_message)
+            .setNegativeButton(R.string.stay_in_class, null)
+            .setPositiveButton(R.string.open_invite) { _, _ -> webView.loadUrl(url) }
+            .show()
     }
 
     private fun webAppLinkUrl(intent: Intent?): String? {
@@ -405,7 +599,8 @@ class MainActivity : ComponentActivity() {
         val micEnabled = request.getBooleanExtra("micEnabled", false)
         lifecycleScope.launch {
             try {
-                val tokenResponse = withContext(Dispatchers.IO) { requestRoomToken(server, code, "$name (Android)") }
+                val parentToken = meetingSessionToken
+                val tokenResponse = withContext(Dispatchers.IO) { requestRoomToken(server, code, "$name (Android)", parentToken) }
                 val nativeRoom = LiveKit.create(applicationContext)
                 nativeRoom.connect(tokenResponse.getString("livekitUrl"), tokenResponse.getString("livekitToken"))
                 shareRoom?.disconnect()
@@ -459,7 +654,7 @@ class MainActivity : ComponentActivity() {
         socket.connect()
     }
 
-    private fun requestRoomToken(server: String, code: String, name: String): JSONObject {
+    private fun requestRoomToken(server: String, code: String, name: String, parentToken: String?): JSONObject {
         val encodedCode = java.net.URLEncoder.encode(code, Charsets.UTF_8.name())
         val connection = (URL("$server/api/rooms/$encodedCode/join").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -467,11 +662,16 @@ class MainActivity : ComponentActivity() {
             readTimeout = 15_000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
+            if (parentToken != null) setRequestProperty("Authorization", "Bearer $parentToken")
         }
         try {
-            val guestKey = ByteArray(32).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it) }
-            val body = JSONObject().put("displayName", name).put("guestKey", guestKey).toString()
-            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val preferences = getSharedPreferences("judo_meeting", MODE_PRIVATE)
+            val guestKey = preferences.getString("screenShareGuestKey", null)
+                ?: ByteArray(32).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it) }
+                    .also { preferences.edit().putString("screenShareGuestKey", it).apply() }
+            val body = JSONObject().put("displayName", name).put("guestKey", guestKey)
+            if (parentToken != null) body.put("screenShareCompanion", true)
+            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val statusCode = connection.responseCode
             val stream = if (statusCode in 200..299) connection.inputStream else connection.errorStream
             val response = stream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
@@ -532,6 +732,15 @@ class MainActivity : ComponentActivity() {
         classroomSocket?.disconnect()
         classroomSocket = null
         nativeMicEnabled = false
+    }
+
+    private fun endNativeSession() {
+        meetingActiveRequested = false
+        meetingSessionToken = null
+        if (keepAliveStarted.compareAndSet(true, false)) {
+            stopService(Intent(this, MeetingKeepAliveService::class.java))
+        }
+        leaveNativeMeeting()
     }
 
     private fun startMeetingKeepAlive() {
@@ -662,22 +871,24 @@ class MainActivity : ComponentActivity() {
                 if (active) {
                     meetingActiveRequested = true
                     meetingTitle = title?.trim()?.take(120)?.ifBlank { "Live class" } ?: "Live class"
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
-                        if (!notificationPermissionRequestPending) {
-                            notificationPermissionRequestPending = true
-                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                    } else {
-                        startMeetingKeepAlive()
-                    }
+                    startMeetingKeepAlive()
                 } else {
-                    meetingActiveRequested = false
-                    notificationPermissionRequestPending = false
-                    if (keepAliveStarted.compareAndSet(true, false)) {
-                        stopService(Intent(this@MainActivity, MeetingKeepAliveService::class.java))
-                    }
-                    leaveNativeMeeting()
+                    endNativeSession()
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun setMeetingSession(token: String) {
+            runOnUiThread {
+                if (isJudoHost(Uri.parse(webView.url ?: HOME_URL).host)) meetingSessionToken = token
+            }
+        }
+
+        @JavascriptInterface
+        fun openSettings() {
+            runOnUiThread {
+                if (isJudoHost(Uri.parse(webView.url ?: HOME_URL).host)) showAppSettings()
             }
         }
 
@@ -706,6 +917,27 @@ class MainActivity : ComponentActivity() {
     }
 
     private inner class JudoWebViewClient : WebViewClient() {
+        override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+            if (meetingActiveRequested) endNativeSession()
+            failedPage = null
+            offlinePanel.visibility = View.GONE
+            view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            pageProgress.progress = 0
+            pageProgress.visibility = View.VISIBLE
+        }
+
+        override fun onPageFinished(view: WebView, url: String) {
+            if (view.url == url) pageProgress.visibility = View.GONE
+        }
+
+        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+            if (request.isForMainFrame) showPageFailure(request.url.toString())
+        }
+
+        override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+            if (request.isForMainFrame && response.statusCode >= 400) showPageFailure(request.url.toString())
+        }
+
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = routeUri(request.url)
         @Suppress("DEPRECATION")
         override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = routeUri(Uri.parse(url))
@@ -726,26 +958,28 @@ class MainActivity : ComponentActivity() {
     }
 
     private inner class JudoWebChromeClient : WebChromeClient() {
+        override fun onProgressChanged(view: WebView, progress: Int) {
+            pageProgress.progress = progress
+            if (progress == 100) pageProgress.visibility = View.GONE
+        }
+
         override fun onPermissionRequest(request: PermissionRequest) {
             runOnUiThread {
-                if (!isJudoHost(Uri.parse(request.origin.toString()).host)) {
+                val origin = Uri.parse(request.origin.toString())
+                if (origin.scheme != "https" || !isJudoHost(origin.host) ||
+                    request.resources.isEmpty() || request.resources.any { mediaPermission(it) == null }
+                ) {
                     request.deny()
                     return@runOnUiThread
                 }
-                val missing = buildList {
-                    if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in request.resources && !hasPermission(Manifest.permission.CAMERA)) add(Manifest.permission.CAMERA)
-                    if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in request.resources && !hasPermission(Manifest.permission.RECORD_AUDIO)) add(Manifest.permission.RECORD_AUDIO)
-                }
-                if (missing.isEmpty()) request.grant(request.resources) else {
-                    pendingWebPermission?.deny()
-                    pendingWebPermission = request
-                    webPermissionsLauncher.launch(missing.toTypedArray())
-                }
+                queuedWebPermissions.addLast(request)
+                requestNextWebPermission()
             }
         }
 
         override fun onPermissionRequestCanceled(request: PermissionRequest) {
-            if (pendingWebPermission == request) pendingWebPermission = null
+            if (activeWebPermission == request) activeWebPermission = null
+            else queuedWebPermissions.remove(request)
         }
 
         override fun onShowFileChooser(webView: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
@@ -763,16 +997,15 @@ class MainActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
     }
 
-    override fun onBackPressed() {
-        if (::webView.isInitialized && webView.canGoBack()) webView.goBack() else super.onBackPressed()
-    }
-
     override fun onDestroy() {
-        pendingWebPermission?.deny()
-        pendingWebPermission = null
+        activeWebPermission?.deny()
+        activeWebPermission = null
+        val queued = queuedWebPermissions.toList()
+        queuedWebPermissions.clear()
+        queued.forEach { it.deny() }
         pendingFileChooser?.onReceiveValue(null)
         pendingFileChooser = null
-        leaveNativeMeeting()
+        endNativeSession()
         if (::webView.isInitialized) {
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.stopLoading()
@@ -783,12 +1016,14 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val HOME_URL = "https://judomeet.online/"
-        private const val NOTIFICATION_PREFERENCES = "judo_notifications"
-        private const val NOTIFICATION_PERMISSION_ASKED = "startup_permission_asked_v4"
         private const val UPDATE_INFO_URL = "https://judomeet.online/android-update.json"
         private const val UPDATE_PREFERENCES = "android_app_updates"
         private const val NOTIFIED_VERSION = "notifiedVersion"
         private const val DOWNLOADED_VERSION = "downloadedVersion"
+        private const val DEFERRED_VERSION = "deferredVersion"
+        private const val UPDATE_ALERTS_ENABLED = "updateAlertsEnabled"
+        private const val UPDATE_PERMISSION_ASKED = "updatePermissionAsked"
+        private const val ACTION_CHECK_UPDATE = "online.arnabmalakar.judo.CHECK_UPDATE"
         private const val UPDATE_NOTIFICATION_CHANNEL = "judo_app_updates"
         private const val UPDATE_NOTIFICATION_ID = 9105
         private const val MAX_UPDATE_SIZE = 200L * 1024L * 1024L

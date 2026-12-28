@@ -303,9 +303,6 @@
 .android-app-landing .meet-hero{display:block;max-width:680px;margin-inline:auto}
 .android-app-landing .meet-hero-copy{display:none}
 .android-app-landing .meet-join-column{max-width:620px;margin-inline:auto}
-.android-app-keyboard-open .android-keyboard-scrim{position:fixed;inset:0;z-index:80;background:rgba(19,20,22,.28);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);pointer-events:none}
-.android-app-keyboard-open .meet-join-column{position:fixed;display:block;z-index:81;top:12px;left:50%;transform:translateX(-50%);width:min(620px,calc(100% - 24px));max-width:none;max-height:calc(100dvh - 24px);margin:0;overflow:auto;overscroll-behavior:contain}
-.android-app-keyboard-open .meet-join-card{max-height:calc(100dvh - 24px);overflow:auto;margin:0}
 @media(max-width:850px){
   .meet-main{min-height:0;padding:44px 22px}
   .meet-hero{grid-template-columns:1fr;gap:32px}
@@ -465,3 +462,120 @@
 
 
 .mobile-menu-action{display:none}@media(max-width:560px){.meeting-control-center .mobile-direct-control{display:none}.mobile-menu-action{display:flex!important}}
+
+.judo-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  color: inherit;
+}
+.judo-dialog::backdrop { background: rgba(12, 16, 24, .62); }
+.invite-page { min-height: 100dvh; background: var(--meet-bg); color: var(--meet-text); }
+.invite-card { width: min(420px, calc(100% - 32px)); margin: clamp(24px, 8vh, 72px) auto; }
+.invite-card h1 { margin: 0 0 22px; font-size: clamp(1.6rem, 6vw, 2.2rem); line-height: 1.15; overflow-wrap: anywhere; }
+.invite-code { margin: 0 0 8px; color: var(--meet-muted); }
+.invite-status { padding: 24px; text-align: center; }
+@media (max-width: 760px) {
+  .meeting-controls { position: relative; z-index: 8; }
+}
+.mic-test { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+.mic-test meter { width: min(170px, 38vw); height: 14px; }
+.prejoin-join-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.prejoin-join-actions > .button { flex: 1 1 max-content; }
+
+
+/* Phone layouts keep the primary action within reach without shrinking its tap target. */
+.meet-join-column > .teacher-actions,
+.meet-join-column > .meet-download-app { width: 100%; margin: 12px 0 0; }
+.meet-join-column > .meet-download-app { justify-content: center; }
+
+@media (max-width: 760px), (pointer: coarse) and (max-width: 960px) and (max-height: 480px) {
+  .meet-main { padding-block: 14px 24px; }
+  .meet-hero { display: block; }
+  .meet-hero-copy, .meet-join-card-header, .meet-join-foot, .meet-preview-card { display: none; }
+  .meet-hero .meet-join-column { display: block; width: 100%; max-width: 500px; margin-inline: auto; }
+  .meet-join-column > .meet-download-app { min-height: 44px; }
+  .meet-join-form > input { min-height: 48px; font-size: 16px; }
+  .meet-join-form > button, .teacher-actions > summary, .teacher-action-row { min-height: 46px; }
+  .meet-topbar .theme-toggle, .meet-topbar .icon-button, .meet-topbar .meet-teacher-button { min-height: 44px; }
+  .meet-topbar .theme-toggle, .meet-topbar .icon-button { min-width: 44px; }
+  .prejoin-main { padding-block: 16px 24px; gap: 14px; }
+  .prejoin-copy h1 { font-size: clamp(27px, 7vw, 36px); margin-block: 0 8px; }
+  .prejoin-copy .eyebrow, .prejoin-copy > p, .prejoin-copy .privacy-note { display: none; }
+  .prejoin-copy .prejoin-room { margin-block: 0; }
+  .prejoin-main .preview-stage { aspect-ratio: 16 / 10; min-height: 0; max-height: 36dvh; }
+  .prejoin-main .round-control { min-width: 44px; min-height: 44px; }
+  .prejoin-join-actions > .button { min-height: 46px; }
+
+  .meeting-shell { height: var(--meeting-viewport-height, 100dvh); min-height: 0; }
+  .meeting-shell .meeting-header { min-height: 52px; height: 52px; }
+  .meeting-shell .meeting-controls {
+    display: grid;
+    grid-template-columns: minmax(0, 4fr) minmax(0, 1fr);
+    gap: 4px;
+    flex: none;
+    min-height: 0;
+    padding: 6px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  }
+  .meeting-shell .meeting-control-left,
+  .meeting-shell .meeting-control-right .end-meeting-button,
+  .meeting-shell .meeting-control-center .mobile-direct-control { display: none; }
+  .meeting-shell .meeting-control-center { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+  .meeting-shell .meeting-device-control > .device-picker-trigger { display: none; }
+  .meeting-shell :is(.meeting-device-control, .more-control-wrap, .meeting-control-right) { min-width: 0; width: 100%; }
+  .meeting-shell :is(.meeting-control, .leave-button) {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 3px;
+    min-width: 44px;
+    min-height: 50px;
+    width: 100%;
+    padding: 4px;
+    font-size: 11px;
+  }
+  .meeting-shell :is(.meeting-control, .leave-button) > span:not(.control-badge) { display: inline; white-space: nowrap; }
+  .meeting-shell .meeting-main { padding: 5px 8px 0; }
+  .meeting-shell .meeting-main-with-panel { display: block; position: relative; min-height: 0; overflow: hidden; }
+  .meeting-shell .meeting-main-with-panel > .meeting-panel {
+    position: absolute;
+    z-index: 7;
+    inset: 0;
+    min-height: 0;
+    max-height: none;
+    width: auto;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .meeting-shell .meeting-main-with-panel .meeting-stage { visibility: hidden; }
+  .meeting-shell .meeting-panel .panel-header > .icon-button,
+  .meeting-shell .people-panel-close, .meeting-shell .chat-composer button { min-height: 44px; min-width: 44px; }
+  .meeting-shell .meeting-panel :is(input, textarea, select) { font-size: 16px; }
+  .meeting-shell.meeting-keyboard-open .meeting-controls { display: none; }
+  .meeting-shell.meeting-keyboard-open .meeting-panel .panel-header { min-height: 0; padding-block: 4px; }
+  .meeting-shell.meeting-keyboard-open .meeting-panel .panel-header span { display: none; }
+  .meeting-more-dialog .modal-head > .icon-button { min-width: 44px; min-height: 44px; }
+  .meeting-more-dialog { inset: auto 0 0; max-width: none; width: 100%; margin: 0; }
+  .meeting-more-dialog .more-popover { position: static; width: 100%; max-height: none; box-shadow: none; transform: none; padding: 0; border: 0; background: transparent; }
+  .meeting-more-dialog .more-popover > button { min-height: 44px; }
+  .meeting-more-dialog .mobile-menu-action { display: flex; }
+}
+
+@media (max-width: 760px) and (max-height: 480px) {
+  .meeting-shell .meeting-header { min-height: 42px; height: 42px; }
+  .meeting-shell :is(.meeting-control, .leave-button) { min-height: 44px; }
+}
+
+.meeting-reconnect .button { min-height: 36px; margin-left: auto; white-space: nowrap; }
+.mobile-device-settings { padding: 4px 8px; }
+.mobile-device-settings summary { display: flex; min-height: 44px; align-items: center; gap: 8px; cursor: pointer; }
+.mobile-device-settings summary::-webkit-details-marker { display: none; }
+.mobile-device-settings label { display: grid; gap: 5px; margin-block: 8px; }
+.mobile-device-settings select { min-height: 44px; font-size: 16px; max-width: 100%; }
+.mobile-audio-options { display: grid; gap: 4px; }
+.mobile-audio-options button { min-height: 44px; text-align: left; }
+.meeting-more-dialog .mobile-end-action { color: #cf4343; }

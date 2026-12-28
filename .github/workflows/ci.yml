@@ -1,0 +1,41 @@
+name: Build and browser tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - name: Start LiveKit
+        run: |
+          docker run --detach --name judo-livekit --network host livekit/livekit-server:v1.13.9 --dev --bind 127.0.0.1
+          curl --fail --retry 10 --retry-connrefused --retry-delay 1 http://localhost:7880/
+      - run: npm run test:e2e
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Android preview
+        working-directory: android
+        run: |
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          JAVA_HOME="$JAVA_HOME_17_X64" bash ./gradlew :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: judo-android-preview
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

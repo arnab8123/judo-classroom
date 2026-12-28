@@ -17,8 +17,8 @@
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:label="Judo"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:label="${judoAppLabel}"
+        android:theme="@style/Theme.Judo"
         android:usesCleartextTraffic="false">
         <activity
             android:name=".MainActivity"

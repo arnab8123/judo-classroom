@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.Judo" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">@color/judo_orange</item>
+    </style>
+</resources>

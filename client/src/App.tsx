@@ -1,15 +1,22 @@
 import type React from 'react';
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import {
-  ArrowRight, BookOpen, CalendarClock, CalendarDays, Check, CheckCircle2,
-  ChevronDown, ChevronRight, Copy, Download, GraduationCap, Link2, Moon,
-  ShieldCheck, Sun, Video, X, Zap
+  ArrowRight, BookOpen, CalendarClock, CalendarDays, Check,
+  ChevronRight, Copy, Download, GraduationCap, Link2, Moon,
+  Settings2, ShieldCheck, Smartphone, Sun, UserRound, Video, X, Zap
 } from 'lucide-react';
 import { API_BASE, Classroom, RoomSession, createRoom, finishOAuth, getTeacherToken, getTeacherUser, joinRoom, lookupRoom, logoutTeacher, saveTeacherSession } from './api';
 import PreJoin from './pages/PreJoin';
-import ClassroomView from './pages/Classroom';
+import Dialog from './components/Dialog';
 import TeacherDashboard from './pages/TeacherDashboard';
 import './styles.css';
+import './workspace.css';
+
+const ClassroomView = lazy(() => import('./pages/Classroom'));
+
+function roomCodeInUrl() {
+  return new URLSearchParams(window.location.search).get('room')?.trim().toUpperCase() || '';
+}
 
 type Page = 'home' | 'prejoin' | 'classroom' | 'teacher';
 type PendingJoin = { code: string; displayName: string; room: Classroom };
@@ -21,8 +28,10 @@ const RECENT_CLASS_KEY = 'judoRecentClass';
 
 export default function App() {
   const [page, setPage] = useState<Page>('home');
+  const [inviteCode, setInviteCode] = useState(roomCodeInUrl);
   const [pending, setPending] = useState<PendingJoin | null>(null);
   const [session, setSession] = useState<RoomSession | null>(null);
+  const reconnectRequest = useRef<AbortController | null>(null);
   const [mediaChoice, setMediaChoice] = useState<MediaChoice>({ cameraEnabled: true, micEnabled: true, cameraId: '', micId: '' });
   const [error, setError] = useState('');
   const [joining, setJoining] = useState(false);
@@ -31,7 +40,7 @@ export default function App() {
     if (isAndroidApp) return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
     const saved = localStorage.getItem('judoTheme');
     if (saved === 'dark' || saved === 'light') return saved;
-    return 'dark';
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   });
   const isAndroidApp = typeof navigator !== 'undefined' && navigator.userAgent.includes('JudoAndroidApp');
   const [hasThemeChoice, setHasThemeChoice] = useState(() => !isAndroidApp && ['dark', 'light'].includes(localStorage.getItem('judoTheme') || ''));
@@ -71,20 +80,58 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const code = params.get('room');
-    if (code) {
-      window.history.replaceState({}, '', window.location.pathname);
-      setPending({ code, displayName: '', room: { code, title: 'Classroom', language: 'German', active: true } });
-    }
+    const goBack = () => {
+      reconnectRequest.current?.abort();
+      setInviteCode(roomCodeInUrl());
+      setPending(null);
+      setSession(null);
+      setError('');
+      setPage(window.history.state?.judoPage === 'teacher' && getTeacherToken() ? 'teacher' : 'home');
+      sessionStorage.removeItem('classroomSessionToken');
+    };
+    window.addEventListener('popstate', goBack);
+    return () => window.removeEventListener('popstate', goBack);
   }, []);
+
+  useEffect(() => {
+    const handleAndroidBack = (event: Event) => {
+      if (page === 'prejoin') {
+        event.preventDefault();
+        window.history.back();
+      } else if (page === 'teacher') {
+        event.preventDefault();
+        setPage('home');
+        setHostIntent(null);
+        setError('');
+      } else if (page === 'home' && inviteCode) {
+        event.preventDefault();
+        const url = new URL(window.location.href);
+        url.searchParams.delete('room');
+        window.history.replaceState({}, '', url);
+        setInviteCode('');
+      }
+    };
+    window.addEventListener('judo-back', handleAndroidBack);
+    return () => window.removeEventListener('judo-back', handleAndroidBack);
+  }, [page, inviteCode]);
+
+  useEffect(() => { window.scrollTo(0, 0); }, [page, inviteCode]);
+
+  const previewRoom = (room: Classroom, displayName: string) => {
+    const url = new URL(window.location.href);
+    url.searchParams.set('room', room.code);
+    if (page === 'teacher') window.history.replaceState({ judoPage: 'teacher' }, '');
+    window.history.pushState({ judoPreview: true }, '', url);
+    setInviteCode(room.code);
+    setPending({ code: room.code, displayName, room });
+    setPage('prejoin');
+  };
 
   const beginJoin = async (code: string, displayName: string) => {
     setError('');
     try {
       const { room } = await lookupRoom(code);
-      setPending({ code: room.code, displayName, room });
-      setPage('prejoin');
+      previewRoom(room, displayName);
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not find that meeting.'); }
   };
 
@@ -141,11 +188,26 @@ export default function App() {
 
   const enterFromTeacherDashboard = async (room: Classroom) => {
     setError('');
-    setPending({ code: room.code, displayName: getStoredTeacherName(), room });
-    setPage('prejoin');
+    previewRoom(room, getStoredTeacherName());
+  };
+
+  const reconnectClassroom = async () => {
+    if (!session) return;
+    reconnectRequest.current?.abort();
+    const request = new AbortController();
+    reconnectRequest.current = request;
+    try {
+      const resumed = await joinRoom(session.room.code, session.displayName, request.signal);
+      if (request.signal.aborted) return;
+      setMediaChoice((previous) => ({ ...previous, cameraEnabled: false, micEnabled: false }));
+      setSession(resumed);
+    } finally {
+      if (reconnectRequest.current === request) reconnectRequest.current = null;
+    }
   };
 
   const leaveClassroom = () => {
+    reconnectRequest.current?.abort();
     if (session) {
       const recent: RecentClass = { code: session.room.code, title: session.room.title, language: session.room.language, displayName: session.displayName, leftAt: Date.now() };
       localStorage.setItem(RECENT_CLASS_KEY, JSON.stringify(recent));
@@ -153,18 +215,23 @@ export default function App() {
     sessionStorage.removeItem('classroomSessionToken');
     setSession(null);
     setPending(null);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('room');
+    window.history.replaceState({}, '', url);
+    setInviteCode('');
     setPage(getTeacherToken() ? 'teacher' : 'home');
   };
 
-  if (page === 'prejoin' && pending) return <PreJoin theme={theme} onToggleTheme={() => { setHasThemeChoice(true); setTheme((value) => value === 'light' ? 'dark' : 'light'); }} pending={pending} busy={joining} error={error} onBack={() => { setPage('home'); setError(''); }} onJoin={enterClassroom} />;
-  if (page === 'classroom' && session) return <ClassroomView theme={theme} onToggleTheme={() => { setHasThemeChoice(true); setTheme((value) => value === 'light' ? 'dark' : 'light'); }} session={session} mediaChoice={mediaChoice} onLeave={leaveClassroom} />;
+  if (page === 'prejoin' && pending) return <PreJoin theme={theme} onToggleTheme={() => { setHasThemeChoice(true); setTheme((value) => value === 'light' ? 'dark' : 'light'); }} pending={pending} busy={joining} error={error} onBack={() => window.history.back()} onJoin={enterClassroom} />;
+  if (page === 'classroom' && session) return <Suspense fallback={<p className="invite-status" role="status">Opening classroom…</p>}><ClassroomView theme={theme} onToggleTheme={() => { setHasThemeChoice(true); setTheme((value) => value === 'light' ? 'dark' : 'light'); }} session={session} mediaChoice={mediaChoice} onLeave={leaveClassroom} onReconnect={reconnectClassroom} /></Suspense>;
   if (page === 'teacher') return <TeacherDashboard theme={theme} onToggleTheme={() => { setHasThemeChoice(true); setTheme((value) => value === 'light' ? 'dark' : 'light'); }} onBack={() => { setPage('home'); setHostIntent(null); }} onEnterRoom={enterFromTeacherDashboard} onAuthenticated={onTeacherAuthenticated} hostIntent={Boolean(hostIntent)} initialError={error} />;
+
+  if (inviteCode && !inviteRoom) return <InviteScreen key={inviteCode} code={inviteCode} onContinue={previewRoom} />;
 
   return <LandingPage
     onJoin={beginJoin}
     error={error}
     onTeacher={() => { setPage('teacher'); setError(''); }}
-    initialCode={pending?.code || ''}
     theme={theme}
     onToggleTheme={() => { setHasThemeChoice(true); setTheme((value) => value === 'light' ? 'dark' : 'light'); }}
     onCreateMeeting={createMeeting}
@@ -172,6 +239,61 @@ export default function App() {
     onCloseInvite={() => setInviteRoom(null)}
     onJoinCreated={(code) => { setInviteRoom(null); void beginJoin(code, getStoredTeacherName()); }}
   />;
+}
+
+function AndroidSettingsButton() {
+  const bridge = (window as Window & { JudoNative?: { openSettings?: () => void } }).JudoNative;
+  if (!bridge?.openSettings) return null;
+  return <button className="icon-button" aria-label="App settings" onClick={() => bridge.openSettings?.()}><Settings2 size={18} /></button>;
+}
+
+function InviteScreen({ code, onContinue }: {
+  code: string;
+  onContinue: (room: Classroom, displayName: string) => void;
+}) {
+  const [room, setRoom] = useState<Classroom | null>(null);
+  const [error, setError] = useState('');
+  const [name, setName] = useState(() => getTeacherUser()?.name || '');
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setError('');
+    lookupRoom(code).then(({ room: result }) => {
+      if (!cancelled) setRoom(result);
+    }).catch((err: Error) => {
+      if (!cancelled) setError(err.message || 'Could not load the classroom.');
+    });
+    return () => { cancelled = true; };
+  }, [code, attempt]);
+
+  return (
+    <div className="meet-landing-shell invite-page">
+      <header className="topbar meet-topbar">
+        <a className="brand meet-brand" href="/" aria-label="Judo home"><span className="brand-mark brand-mark-logo"><img src="/judo-logo.svg" alt="" /></span>Judo</a>
+        <AndroidSettingsButton />
+      </header>
+      <main className="invite-card meet-join-card">
+        <div className="invite-symbol"><Link2 size={23} /></div><p className="invite-code">Invitation · {code}</p>
+        <h1>{room?.title || 'Classroom invitation'}</h1>
+        {room ? (
+          <form className="meet-join-form" onSubmit={(event) => {
+            event.preventDefault();
+            if (name.trim()) onContinue(room, name.trim());
+          }}>
+            <label htmlFor="invite-name">Your name</label>
+            <input id="invite-name" autoComplete="name" maxLength={50} required value={name} onChange={(event) => setName(event.target.value)} />
+            <button className="button button-primary button-wide" disabled={!name.trim()}>Continue <ArrowRight size={17} /></button>
+          </form>
+        ) : error ? (
+          <>
+            <p className="form-error" role="alert">{error}</p>
+            <button className="button button-outline" onClick={() => setAttempt((value) => value + 1)}>Try again</button>
+          </>
+        ) : <p role="status">Loading classroom…</p>}
+      </main>
+    </div>
+  );
 }
 
 function getStoredTeacherName() {
@@ -185,11 +307,10 @@ function defaultDateTimeLocal() {
   return local.toISOString().slice(0, 16);
 }
 
-function LandingPage({ onJoin, error, onTeacher, initialCode, theme, onToggleTheme, onCreateMeeting, inviteRoom, onCloseInvite, onJoinCreated }: {
+function LandingPage({ onJoin, error, onTeacher, theme, onToggleTheme, onCreateMeeting, inviteRoom, onCloseInvite, onJoinCreated }: {
   onJoin: (code: string, name: string) => Promise<void>;
   error: string;
   onTeacher: () => void;
-  initialCode: string;
   theme: Theme;
   onToggleTheme: () => void;
   onCreateMeeting: (intent: MeetingIntent) => Promise<void>;
@@ -198,9 +319,38 @@ function LandingPage({ onJoin, error, onTeacher, initialCode, theme, onToggleThe
   onJoinCreated: (code: string) => void;
 }) {
   const isAndroidApp = typeof navigator !== 'undefined' && navigator.userAgent.includes('JudoAndroidApp');
-  const [keyboardOpen, setKeyboardOpen] = useState(false);
-  const [name, setName] = useState('');
-  const [code, setCode] = useState(initialCode);
+  const [name, setName] = useState(() => getTeacherUser()?.name || '');
+  const [code, setCode] = useState('');
+  const [homeSection, setHomeSection] = useState(() => window.location.hash === '#host' ? 'host' : 'join');
+  useEffect(() => {
+    const readSection = () => setHomeSection(window.location.hash === '#host' ? 'host' : 'join');
+    const backFromHost = (event: Event) => {
+      if (window.location.hash !== '#host' || document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      if (window.history.state?.judoHost) window.history.back();
+      else {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        readSection();
+      }
+    };
+    window.addEventListener('hashchange', readSection);
+    window.addEventListener('judo-back', backFromHost);
+    return () => {
+      window.removeEventListener('hashchange', readSection);
+      window.removeEventListener('judo-back', backFromHost);
+    };
+  }, []);
+
+  const selectSection = (section: 'join' | 'host') => {
+    if (section === homeSection) return;
+    const url = new URL(window.location.href);
+    url.hash = section === 'host' ? 'host' : '';
+    if (section === 'host') window.history.pushState({ judoHost: true }, '', url);
+    else if (window.history.state?.judoHost) window.history.back();
+    else window.history.replaceState(null, '', url);
+    setHomeSection(section);
+    window.scrollTo(0, 0);
+  };
   const [busy, setBusy] = useState(false);
   const [modalType, setModalType] = useState<'schedule' | 'host' | null>(null);
   const [meetingTitle, setMeetingTitle] = useState('New meeting');
@@ -216,60 +366,6 @@ function LandingPage({ onJoin, error, onTeacher, initialCode, theme, onToggleThe
     } catch { return null; }
   });
 
-  useEffect(() => {
-    if (!isAndroidApp) return;
-    const viewport = window.visualViewport;
-    let baselineHeight = viewport?.height ?? window.innerHeight;
-    let joinInputFocused = false;
-    let nativeKeyboardSignalSeen = false;
-    let blurTimer = 0;
-    const currentHeight = () => viewport?.height ?? window.innerHeight;
-    const updateKeyboardState = () => {
-      if (nativeKeyboardSignalSeen) return;
-      const height = currentHeight();
-      if (!joinInputFocused) {
-        baselineHeight = height;
-        setKeyboardOpen(false);
-        return;
-      }
-      setKeyboardOpen(height < baselineHeight - 100);
-    };
-    const onNativeKeyboard = (event: Event) => {
-      nativeKeyboardSignalSeen = true;
-      setKeyboardOpen(Boolean((event as CustomEvent<{ visible?: boolean }>).detail?.visible));
-    };
-    const onFocusIn = (event: FocusEvent) => {
-      if (!(event.target instanceof HTMLInputElement) || !event.target.closest('.meet-join-card')) return;
-      joinInputFocused = true;
-      baselineHeight = Math.max(baselineHeight, currentHeight());
-      window.setTimeout(updateKeyboardState, 150);
-    };
-    const onFocusOut = () => {
-      window.clearTimeout(blurTimer);
-      blurTimer = window.setTimeout(() => {
-        const activeElement = document.activeElement;
-        if (!(activeElement instanceof HTMLInputElement) || !activeElement.closest('.meet-join-card')) {
-          joinInputFocused = false;
-        }
-        updateKeyboardState();
-      }, 120);
-    };
-    viewport?.addEventListener('resize', updateKeyboardState);
-    window.addEventListener('resize', updateKeyboardState);
-    window.addEventListener('judo-keyboard', onNativeKeyboard);
-    document.addEventListener('focusin', onFocusIn);
-    document.addEventListener('focusout', onFocusOut);
-    return () => {
-      window.clearTimeout(blurTimer);
-      viewport?.removeEventListener('resize', updateKeyboardState);
-      window.removeEventListener('resize', updateKeyboardState);
-      window.removeEventListener('judo-keyboard', onNativeKeyboard);
-      document.removeEventListener('focusin', onFocusIn);
-      document.removeEventListener('focusout', onFocusOut);
-    };
-  }, [isAndroidApp]);
-
-  useEffect(() => { if (initialCode) setCode(initialCode); }, [initialCode]);
   useEffect(() => { setCopied(false); setCopiedCode(false); }, [inviteRoom?.code]);
   useEffect(() => {
     if (!recentClass) return;
@@ -316,7 +412,7 @@ function LandingPage({ onJoin, error, onTeacher, initialCode, theme, onToggleThe
     setModalType(null);
   };
 
-  const teacherUser = (() => { try { return JSON.parse(localStorage.getItem('teacherUser') || 'null'); } catch { return null; } })();
+  const teacherUser = getTeacherUser();
   const inviteLink = inviteRoom ? `${window.location.origin}/?room=${encodeURIComponent(inviteRoom.code)}` : '';
 
   const copyText = async (text: string, setDone: (value: boolean) => void) => {
@@ -328,52 +424,69 @@ function LandingPage({ onJoin, error, onTeacher, initialCode, theme, onToggleThe
     }
   };
 
-  return <div className={`meet-landing-shell theme-${theme}${isAndroidApp ? ' android-app-landing' : ''}${keyboardOpen ? ' android-app-keyboard-open' : ''}`}>
-    {keyboardOpen && <div className="android-keyboard-scrim" aria-hidden="true" />}
-    <header className="topbar meet-topbar">
-      <a className="brand meet-brand" href="#top" aria-label="Judo home"><span className="brand-mark brand-mark-logo"><img src="/judo-logo.svg" alt="" /></span><span>Judo</span></a>
-      <div className="meet-top-right"><span className="meet-top-caption"><span className="online-dot" /> Simple video meetings</span>{!isAndroidApp && <button className="theme-toggle" onClick={onToggleTheme} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`} title={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}>{theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}<span>{theme === 'light' ? 'Dark mode' : 'Light mode'}</span></button>}<button className="button button-quiet meet-teacher-button" onClick={onTeacher}>{teacherUser ? 'Host dashboard' : 'Host sign in'} <ChevronRight size={16} /></button></div>
+  const hostTools = [
+    { icon: Zap, title: 'Start a meeting now', detail: 'Open a room for this session.', activate: createInstant },
+    { icon: CalendarDays, title: 'Schedule for later', detail: 'Set a date and share the invite.', activate: () => { setMeetingTitle('Team meeting'); setScheduledAt(defaultDateTimeLocal()); setModalType('schedule'); } },
+    { icon: BookOpen, title: 'Create a reusable room', detail: 'Use the same link for recurring classes.', activate: () => { setMeetingTitle('My meeting room'); setModalType('host'); } },
+  ];
+
+  return <div className="workspace-home meet-landing-shell" data-section={homeSection}>
+    <header className="workspace-header">
+      <div className="workspace-bar">
+        <a className="workspace-brand" href="/" aria-label="Judo home"><img src="/judo-logo.svg" alt="" />Judo</a>
+        <span className="workspace-location">Classroom</span>
+        <div className="workspace-utilities">
+          <AndroidSettingsButton />
+          {!isAndroidApp && <button className="workspace-theme" onClick={onToggleTheme} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}>{theme === 'light' ? <Moon size={18} /> : <Sun size={18} />}</button>}
+          <button className="workspace-account" onClick={onTeacher}><UserRound size={16} />{teacherUser ? 'Host dashboard' : 'Host sign in'}</button>
+        </div>
+      </div>
     </header>
 
-    <main id="top" className="meet-main">
-      <section className="meet-hero">
-        <div className="meet-hero-copy">
-          <div className="meet-eyebrow"><span className="meet-eyebrow-icon"><Video size={14} /></span> JUDO CLASSROOM</div>
-          <h1>Join your class.<br /><span>Start learning.</span></h1>
-          <p className="meet-hero-description">Enter your name and class code to join. Students do not need an account.</p>
-          <div className="meet-trust-points"><span><CheckCircle2 size={16} /> Join with a link or code</span><span><CheckCircle2 size={16} /> Guests join with a link</span></div>
-          <a className="meet-download-app" href={`${API_BASE}/downloads/android/latest.apk`}><Download size={16} /> Download the Android app</a>
-          <details className="teacher-actions">
-            <summary><span className="teacher-actions-icon"><GraduationCap size={19} /></span><span><strong>Need a meeting room?</strong><small>Start, schedule, or create a meeting room</small></span><ChevronDown className="teacher-actions-chevron" size={18} /></summary>
-            <div className="teacher-action-list">
-              <button className="teacher-action-row" onClick={createInstant} disabled={createBusy}><span><Zap size={17} /></span><strong>{createBusy ? 'Starting…' : 'Start a meeting now'}</strong><ArrowRight size={16} /></button>
-              <button className="teacher-action-row" onClick={() => { setMeetingTitle('Team meeting'); setScheduledAt(defaultDateTimeLocal()); setModalType('schedule'); }}><span><CalendarDays size={17} /></span><strong>Schedule for later</strong><ArrowRight size={16} /></button>
-              <button className="teacher-action-row" onClick={() => { setMeetingTitle('My meeting room'); setModalType('host'); }}><span><BookOpen size={17} /></span><strong>Create a reusable meeting room</strong><ArrowRight size={16} /></button>
-            </div>
-          </details>
-        </div>
+    <main className="workspace-main">
+      <div className="workspace-columns">
+        <section className="workspace-panel workspace-join" aria-label="Join a class">
+          <h2><Video size={22} />Join a class</h2>
+          {recentClass && <div className="workspace-recent"><Video size={18} /><div><small>Recent classroom</small><strong>{recentClass.title}</strong></div><button className="button button-outline" disabled={busy} onClick={async () => { setBusy(true); await onJoin(recentClass.code, recentClass.displayName); setBusy(false); }}>Rejoin</button></div>}
+          <form className="workspace-form" onSubmit={submitJoin}>
+            <div><label htmlFor="meet-display-name">Your name</label><div className="workspace-field"><UserRound size={17} /><input id="meet-display-name" autoComplete="name" maxLength={50} value={name} onChange={(e) => setName(e.target.value)} placeholder="Enter your name" required /></div></div>
+            <div><label htmlFor="meet-room-code">Meeting code or invite link</label><div className="workspace-field"><Link2 size={17} /><input id="meet-room-code" autoCapitalize="characters" autoCorrect="off" spellCheck={false} enterKeyHint="go" value={code} onChange={(e) => { const value = e.target.value; const match = value.match(/[?&]room=([^&#]+)/); try { setCode(match ? decodeURIComponent(match[1]).trim().toUpperCase() : value); } catch { setCode(value); } }} placeholder="Paste a link or type a code" required /></div></div>
+            {error && <p className="form-error" role="alert">{error}</p>}
+            <button type="submit" className="workspace-submit" disabled={busy}>{busy ? 'Checking room…' : 'Join meeting'} <ArrowRight size={18} /></button>
+          </form>
+          <p className="workspace-note"><ShieldCheck size={15} /> Students can join without an account.</p>
+        </section>
 
-        <aside className="meet-join-column">
-          <div className="meet-join-card">
-            <div className="meet-join-card-header"><span className="meet-join-icon"><Link2 size={20} /></span><span className="meet-secure-tag"><ShieldCheck size={13} /> Ready when you are</span></div>
-            <h2>Join a class</h2><p>Type your name and the meeting code.</p>
-            {recentClass && <div className="recent-class-card"><div className="recent-class-icon"><Video size={17} /></div><div className="recent-class-info"><span>Recently left · Still active</span><strong>{recentClass.title}</strong><small>{recentClass.language} · {recentClass.code}</small></div><button className="button button-outline button-small" disabled={busy} onClick={async () => { setBusy(true); await onJoin(recentClass.code, recentClass.displayName); setBusy(false); }}>{busy ? <span className="spinner" /> : 'Rejoin'}</button></div>}
-            <form className="meet-join-form" onSubmit={submitJoin}>
-              <label htmlFor="meet-display-name">What is your name?</label><input id="meet-display-name" autoComplete="name" maxLength={50} value={name} onChange={(e) => setName(e.target.value)} placeholder="Enter your name" required />
-              <label htmlFor="meet-room-code">Meeting code or link</label><input id="meet-room-code" autoCapitalize="characters" value={code} onChange={(e) => { const value = e.target.value; const match = value.match(/[?&]room=([^&]+)/); try { setCode((match ? decodeURIComponent(match[1]) : value).trim().toUpperCase()); } catch { setCode(value.trim().toUpperCase()); } }} placeholder="Paste link or type code" required />
-              {error && <div role="alert" className="form-error">{error}</div>}
-              <button type="submit" className="button button-primary button-wide" disabled={busy}>{busy ? <span className="spinner" /> : <>Join meeting <ArrowRight size={17} /></>}</button>
-            </form>
-            <div className="meet-join-foot"><span><Check size={13} /> No account needed</span><span><Check size={13} /> Secure room link</span></div>
+        <section className="workspace-panel workspace-host" aria-label="Host a meeting">
+          <h2><GraduationCap size={23} />Host a meeting</h2>
+          <div className="workspace-host-tools">
+            {hostTools.map(({ icon: Icon, title, detail, activate }) => <button key={title} type="button" disabled={createBusy} onClick={activate} aria-label={title}>
+              <span className="workspace-tool-icon"><Icon size={21} /></span>
+              <span><strong>{title}</strong><small>{detail}</small></span>
+              <ChevronRight size={17} />
+            </button>)}
           </div>
-        </aside>
-      </section>
-
+          {homeSection === 'host' && error && <p className="workspace-host-error form-error" role="alert">{error}</p>}
+          <button className="workspace-host-link" onClick={onTeacher}>Open host workspace <ArrowRight size={15} /></button>
+        </section>
+      </div>
+      {!isAndroidApp && <a className="workspace-download" href={`${API_BASE}/downloads/android/latest.apk`}>
+        <span className="workspace-download-icon"><Smartphone size={21} /></span>
+        <span><strong>Download Judo</strong><small>Android app</small></span>
+        <Download className="workspace-download-arrow" size={20} />
+      </a>}
     </main>
-    <footer className="meet-footer"><span>© {new Date().getFullYear()} Judo</span><span>Simple meetings for everyone.</span><a className="orvina-credit" href="https://arnabmalakar.online" target="_blank" rel="noreferrer"><span className="orvina-credit-label"><span className="orvina-credit-by">Created by</span> <span className="orvina-credit-name">ARNAB</span></span></a><button onClick={onTeacher}>Host workspace <ArrowRight size={13} /></button></footer>
+    <footer className="workspace-footer">
+      <span>Created by</span>
+      <a href="https://arnabmalakar.online" target="_blank" rel="noreferrer">ARNAB</a>
+    </footer>
+    <nav className="workspace-dock" aria-label="Classroom home">
+      <button aria-current={homeSection === 'join' ? 'page' : undefined} onClick={() => selectSection('join')}><Video size={19} />Join</button>
+      <button aria-current={homeSection === 'host' ? 'page' : undefined} onClick={() => selectSection('host')}><GraduationCap size={20} />Host</button>
+    </nav>
 
-    {modalType && <div className="modal-backdrop meet-modal-backdrop" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) setModalType(null); }}><div className="modal-card meet-create-modal" role="dialog" aria-modal="true" aria-labelledby="meet-create-title"><div className="modal-head"><div><span className="eyebrow">{modalType === 'schedule' ? 'PLAN AHEAD' : 'HOST WORKSPACE'}</span><h2 id="meet-create-title">{modalType === 'schedule' ? 'Schedule a meeting' : 'Create a meeting room'}</h2></div><button className="icon-button" onClick={() => setModalType(null)} aria-label="Close"><X size={19} /></button></div><form className="join-form" onSubmit={submitModal}><label htmlFor="new-meeting-title">Meeting title</label><input id="new-meeting-title" autoFocus maxLength={100} value={meetingTitle} onChange={(e) => setMeetingTitle(e.target.value)} placeholder="e.g. German A2 speaking practice" required /><label htmlFor="new-meeting-language">Meeting type</label><select id="new-meeting-language" value={language} onChange={(e) => setLanguage(e.target.value)}><option>German</option><option>English</option><option>French</option><option>Spanish</option><option>Other</option></select>{modalType === 'schedule' && <><label htmlFor="new-meeting-time">Date and time</label><input id="new-meeting-time" type="datetime-local" min={defaultDateTimeLocal()} value={scheduledAt} onChange={(e) => setScheduledAt(e.target.value)} required /><p className="meet-modal-help">The meeting link is created now, so you can share it with students in advance.</p></>}{error && <div role="alert" className="form-error">{error}</div>}<div className="modal-actions"><button type="button" className="button button-outline" onClick={() => setModalType(null)}>Cancel</button><button type="submit" className="button button-primary" disabled={createBusy}>{createBusy ? <span className="spinner" /> : <>{modalType === 'schedule' ? <CalendarClock size={16} /> : <GraduationCap size={16} />}{modalType === 'schedule' ? 'Schedule meeting' : 'Create meeting'} </>}</button></div></form><div className="meet-host-security"><ShieldCheck size={15} /> You’ll be the host and can manage the room.</div></div></div>}
+    {modalType && <Dialog className="modal-card meet-create-modal" labelledBy="meet-create-title" onClose={() => setModalType(null)}><div className="modal-head"><div><span className="eyebrow">{modalType === 'schedule' ? 'PLAN AHEAD' : 'HOST WORKSPACE'}</span><h2 id="meet-create-title">{modalType === 'schedule' ? 'Schedule a meeting' : 'Create a meeting room'}</h2></div><button className="icon-button" onClick={() => setModalType(null)} aria-label="Close"><X size={19} /></button></div><form className="join-form" onSubmit={submitModal}><label htmlFor="new-meeting-title">Meeting title</label><input id="new-meeting-title" data-initial-focus maxLength={100} value={meetingTitle} onChange={(e) => setMeetingTitle(e.target.value)} placeholder="e.g. German A2 speaking practice" required /><label htmlFor="new-meeting-language">Meeting type</label><select id="new-meeting-language" value={language} onChange={(e) => setLanguage(e.target.value)}><option>German</option><option>English</option><option>French</option><option>Spanish</option><option>Other</option></select>{modalType === 'schedule' && <><label htmlFor="new-meeting-time">Date and time</label><input id="new-meeting-time" type="datetime-local" min={defaultDateTimeLocal()} value={scheduledAt} onChange={(e) => setScheduledAt(e.target.value)} required /><p className="meet-modal-help">The meeting link is created now, so you can share it with students in advance.</p></>}{error && <div role="alert" className="form-error">{error}</div>}<div className="modal-actions"><button type="button" className="button button-outline" onClick={() => setModalType(null)}>Cancel</button><button type="submit" className="button button-primary" disabled={createBusy}>{createBusy ? <span className="spinner" /> : <>{modalType === 'schedule' ? <CalendarClock size={16} /> : <GraduationCap size={16} />}{modalType === 'schedule' ? 'Schedule meeting' : 'Create meeting'} </>}</button></div></form><div className="meet-host-security"><ShieldCheck size={15} /> You’ll be the host and can manage the room.</div></Dialog>}
 
-    {inviteRoom && <div className="modal-backdrop meet-modal-backdrop" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) onCloseInvite(); }}><div className="modal-card meet-invite-modal" role="dialog" aria-modal="true" aria-labelledby="invite-title"><button className="icon-button meet-invite-close" onClick={onCloseInvite} aria-label="Close"><X size={19} /></button><div className="meet-invite-success"><span><Check size={25} /></span></div><span className="eyebrow">MEETING CREATED</span><h2 id="invite-title">Your meeting is ready</h2><p className="meet-invite-description">Share the link to open Judo with the class code filled in.</p><div className="meet-invite-detail"><span>Meeting</span><strong>{inviteRoom.title}</strong><small>{inviteRoom.language}{inviteRoom.scheduledAt ? ` · ${new Date(inviteRoom.scheduledAt).toLocaleString()}` : ' · Ready to start'}</small></div><div className="meet-code-box"><span>MEETING ID</span><strong>{inviteRoom.code}</strong><button className="button button-outline button-small" onClick={() => copyText(inviteLink, setCopiedCode)}><Copy size={14} />{copiedCode ? 'Copied link' : 'Copy class link'}</button></div><button className="button button-primary button-wide" onClick={() => copyText(inviteLink, setCopied)}>{copied ? <Check size={16} /> : <Copy size={16} />}{copied ? 'Invitation link copied' : 'Copy invitation link'}</button><button className="button button-outline button-wide" onClick={() => onJoinCreated(inviteRoom.code)}><Video size={16} /> Join meeting now <ArrowRight size={15} /></button><p className="meet-invite-warning"><ShieldCheck size={14} /> You are the host. Keep the invite link private to your class.</p></div></div>}
+    {inviteRoom && <Dialog className="modal-card meet-invite-modal" labelledBy="invite-title" onClose={onCloseInvite}><button className="icon-button meet-invite-close" onClick={onCloseInvite} aria-label="Close"><X size={19} /></button><div className="meet-invite-success"><span><Check size={25} /></span></div><span className="eyebrow">MEETING CREATED</span><h2 id="invite-title">Your meeting is ready</h2><p className="meet-invite-description">Share the link to open Judo with the class code filled in.</p><div className="meet-invite-detail"><span>Meeting</span><strong>{inviteRoom.title}</strong><small>{inviteRoom.language}{inviteRoom.scheduledAt ? ` · ${new Date(inviteRoom.scheduledAt).toLocaleString()}` : ' · Ready to start'}</small></div><div className="meet-code-box"><span>MEETING ID</span><strong>{inviteRoom.code}</strong><button className="button button-outline button-small" onClick={() => copyText(inviteLink, setCopiedCode)}><Copy size={14} />{copiedCode ? 'Copied link' : 'Copy class link'}</button></div><button className="button button-primary button-wide" onClick={() => copyText(inviteLink, setCopied)}>{copied ? <Check size={16} /> : <Copy size={16} />}{copied ? 'Invitation link copied' : 'Copy invitation link'}</button><button className="button button-outline button-wide" onClick={() => onJoinCreated(inviteRoom.code)}><Video size={16} /> Join meeting now <ArrowRight size={15} /></button><p className="meet-invite-warning"><ShieldCheck size={14} /> You are the host. Keep the invite link private to your class.</p></Dialog>}
   </div>;
 }

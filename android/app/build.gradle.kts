@@ -27,8 +27,16 @@ android {
         applicationId = "online.arnabmalakar.judo"
         minSdk = 26
         targetSdk = 36
-        versionCode = 11
-        versionName = "1.1.0"
+        versionCode = 13
+        versionName = "1.3.0"
+        manifestPlaceholders["judoAppLabel"] = "Judo"
+    }
+
+    buildTypes {
+        getByName("debug") {
+            applicationIdSuffix = ".debug"
+            manifestPlaceholders["judoAppLabel"] = "Judo Preview"
+        }
     }
 
     if (releaseSigningProperties.getProperty("storeFile") != null) {

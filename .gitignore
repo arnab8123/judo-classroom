@@ -23,3 +23,6 @@ android/*.keystore
 android/keystore.properties
 android/PLAY_STORE_SIGNING.txt
 *.aab
+
+/playwright-report/
+/test-results/

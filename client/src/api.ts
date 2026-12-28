@@ -26,10 +26,12 @@ export type RoomSession = {
   role: 'teacher' | 'participant';
   displayName: string;
   participantId: string;
+  notesOwnerId: string;
 };
 export type TeacherUser = { id: string; name: string; email: string; role: string };
 export type ChatMessage = { id: string; senderName: string; senderId?: string; body: string; createdAt: string };
 export type ClassroomFile = { id: string; uploaderName: string; originalName: string; mimeType: string; sizeBytes: number; createdAt: string };
+export type AttendanceEntry = { participantId: string; displayName: string; role: string; joinedAt: string; leftAt: string | null };
 export type PersonalNote = { id: string; classroomCode?: string; title: string; content: string; updatedAt: string };
 
 function tokenFromStorage() {
@@ -60,7 +62,7 @@ export async function api<T>(path: string, options: RequestInit = {}, token?: st
 export async function lookupRoom(code: string) {
   return api<{ room: Classroom }>(`/api/rooms/lookup/${encodeURIComponent(code.trim())}`, { method: 'GET' }, '');
 }
-export async function joinRoom(code: string, displayName: string): Promise<RoomSession> {
+export async function joinRoom(code: string, displayName: string, signal?: AbortSignal): Promise<RoomSession> {
   // Modern supported browsers expose crypto.randomUUID() on localhost/HTTPS.
   // Keeping the guest key to UUID-derived characters matches the API validation rules.
   let guestKey = localStorage.getItem('judoGuestKey') || localStorage.getItem('linguaroomGuestKey');
@@ -78,8 +80,10 @@ export async function joinRoom(code: string, displayName: string): Promise<RoomS
   const teacherToken = getTeacherToken();
   const result = await api<RoomSession>(`/api/rooms/${encodeURIComponent(code)}/join`, {
     method: 'POST',
+    signal,
     body: JSON.stringify({ displayName, guestKey })
   }, teacherToken);
+  signal?.throwIfAborted();
   sessionStorage.setItem('classroomSessionToken', result.sessionToken);
   return result;
 }
@@ -119,7 +123,7 @@ export async function endRoom(code: string) {
   return api<{ ok: boolean }>(`/api/rooms/${encodeURIComponent(code)}/end`, { method: 'POST' }, getTeacherToken());
 }
 export async function deleteRoom(code: string) { return api<{ ok: boolean }>(`/api/rooms/${encodeURIComponent(code)}`, { method: 'DELETE' }, getTeacherToken()); }
-export async function getAttendance(code: string) { return api<{ attendance: { displayName: string; role: string; joinedAt: string; leftAt: string | null }[] }>(`/api/rooms/${encodeURIComponent(code)}/attendance`, {}, getTeacherToken()); }
+export async function getAttendance(code: string) { return api<{ attendance: AttendanceEntry[] }>(`/api/rooms/${encodeURIComponent(code)}/attendance`, {}, getTeacherToken()); }
 export async function uploadFiles(code: string, files: FileList | File[]) {
   const form = new FormData();
   form.append('roomCode', code);
@@ -163,7 +167,7 @@ export async function downloadAttendance(code: string) {
   URL.revokeObjectURL(url);
 }
 export async function getNotes(token: string) { return api<{ notes: PersonalNote[] }>('/api/notes', {}, token); }
-export async function saveNote(note: Partial<PersonalNote>, token: string) {
+export async function saveNote(note: Partial<PersonalNote> & { draftId?: string }, token: string) {
   return api<{ note: PersonalNote }>('/api/notes', { method: 'POST', body: JSON.stringify(note) }, token);
 }
 export async function deleteNote(id: string, token: string) {

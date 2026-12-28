@@ -558,7 +558,20 @@ app.post('/api/rooms/:code/join', async (req, res) => {
     const guestKey = String(req.body?.guestKey || '');
     if (displayName.length < 1) return res.status(400).json({ error: 'Enter the name you want classmates to see.' });
     if (guestKey.length < 32 || guestKey.length > 100 || !/^[a-zA-Z0-9-]+$/.test(guestKey)) return res.status(400).json({ error: 'Guest identity is invalid. Refresh the page and try again.' });
-    const teacher = optionalTeacher(req);
+    let companionAttendance;
+    if (req.body?.screenShareCompanion === true) {
+      let parent;
+      try { parent = verifyAppToken(readBearer(req)); }
+      catch { return res.status(401).json({ error: 'Rejoin the classroom before sharing your screen.' }); }
+      if (parent.roomCode !== code || !parent.ownerKey || !parent.sessionId || parent.companionAttendance) {
+        return res.status(403).json({ error: 'This session cannot share a screen for this classroom.' });
+      }
+      if (db.prepare('SELECT 1 FROM room_blocks WHERE classroom_code=? AND participant_key=?').get(code, parent.ownerKey)) {
+        return res.status(403).json({ error: 'The host removed you from this classroom.' });
+      }
+      companionAttendance = { participantId: attendanceIdFor(code, parent.ownerKey), displayName: parent.displayName, role: parent.role };
+    }
+    const teacher = companionAttendance ? null : optionalTeacher(req);
     const isHost = Boolean(teacher && teacher.userId === room.host_user_id);
     const role = isHost ? 'teacher' : 'participant';
     const ownerKey = isHost ? `teacher:${teacher.userId}` : `guest:${guestKey}`;
@@ -572,7 +585,8 @@ app.post('/api/rooms/:code/join', async (req, res) => {
       sessionId,
       displayName,
       role,
-      ...(isHost ? { userId: teacher.userId } : {})
+      ...(isHost ? { userId: teacher.userId } : {}),
+      ...(companionAttendance ? { companionAttendance } : {})
     }, { expiresIn: '4h' });
     const identity = `${isHost ? 'teacher' : 'guest'}-${sessionId}`;
     const lkToken = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
@@ -583,7 +597,9 @@ app.post('/api/rooms/:code/join', async (req, res) => {
     });
     lkToken.addGrant({ roomJoin: true, room: code, canPublish: true, canSubscribe: true, canPublishData: true });
     const livekitToken = await lkToken.toJwt();
-    res.json({ sessionToken, livekitToken, livekitUrl: browserLiveKitUrl(req), room: safeRoom(room), role, displayName, participantId: sessionId });
+    res.json({ sessionToken, livekitToken, livekitUrl: browserLiveKitUrl(req), room: safeRoom(room), role, displayName, participantId: sessionId,
+      notesOwnerId: crypto.createHash('sha256').update(JSON.stringify(['notes', ownerKey])).digest('hex')
+    });
   } catch (error) {
     console.error('Room join token error:', error?.message || error);
     res.status(500).json({ error: 'Could not prepare the classroom session. Check the server configuration.' });
@@ -592,7 +608,7 @@ app.post('/api/rooms/:code/join', async (req, res) => {
 
 app.get('/api/rooms', requireTeacher, (req, res) => {
   const rows = db.prepare(`SELECT c.*, u.name AS teacher_name FROM classrooms c JOIN users u ON u.id=c.host_user_id WHERE c.host_user_id=? ORDER BY c.created_at DESC`).all(req.teacher.userId);
-  res.json({ rooms: rows.map((row) => ({ ...safeRoom(row), id: row.id, participantCount: db.prepare('SELECT COUNT(DISTINCT participant_key) AS count FROM attendance WHERE classroom_code=? AND id IN (SELECT id FROM attendance a2 WHERE a2.participant_key=attendance.participant_key AND a2.classroom_code=attendance.classroom_code ORDER BY joined_at DESC LIMIT 1) AND left_at IS NULL').get(row.code).count })) });
+  res.json({ rooms: rows.map((row) => ({ ...safeRoom(row), id: row.id, participantCount: db.prepare('SELECT COUNT(DISTINCT participant_key) AS count FROM attendance WHERE classroom_code=? AND left_at IS NULL').get(row.code).count })) });
 });
 
 app.post('/api/rooms', requireTeacher, (req, res) => {
@@ -627,29 +643,49 @@ app.post('/api/rooms/:code/end', requireTeacher, async (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/rooms/:code/attendance.csv', requireTeacher, (req, res) => {
+function attendanceIdFor(code, ownerKey) {
+  return crypto.createHash('sha256').update(JSON.stringify([code, ownerKey])).digest('hex');
+}
+
+const attendanceReport = db.prepare(`
+  WITH sessions AS (
+    SELECT participant_key, display_name, role,
+      MIN(joined_at) OVER (PARTITION BY participant_key) AS first_join,
+      CASE WHEN COUNT(left_at) OVER (PARTITION BY participant_key) = COUNT(*) OVER (PARTITION BY participant_key)
+        THEN MAX(left_at) OVER (PARTITION BY participant_key) END AS last_leave,
+      ROW_NUMBER() OVER (PARTITION BY participant_key ORDER BY joined_at DESC, rowid DESC) AS latest
+    FROM attendance WHERE classroom_code=?
+  )
+  SELECT participant_key AS participantId, display_name AS displayName, role,
+    first_join AS joinedAt, last_leave AS leftAt
+  FROM sessions WHERE latest=1 ORDER BY joinedAt DESC, participantId
+`);
+
+function classroomAttendance(req, res, next) {
   const code = normalizeCode(req.params.code);
-  const room = db.prepare('SELECT * FROM classrooms WHERE code=? AND host_user_id=?').get(code, req.teacher.userId);
+  const room = db.prepare('SELECT id FROM classrooms WHERE code=? AND host_user_id=?').get(code, req.teacher.userId);
   if (!room) return res.status(404).json({ error: 'Classroom not found.' });
-  const rows = db.prepare('SELECT display_name, role, MIN(joined_at) AS joined_at, CASE WHEN SUM(left_at IS NULL)>0 THEN NULL ELSE MAX(left_at) END AS left_at FROM attendance WHERE classroom_code=? GROUP BY participant_key ORDER BY joined_at ASC').all(code);
+  res.locals.attendance = attendanceReport.all(code);
+  res.locals.attendanceCode = code;
+  next();
+}
+
+app.get('/api/rooms/:code/attendance.csv', requireTeacher, classroomAttendance, (_req, res) => {
+  const { attendance, attendanceCode } = res.locals;
   const escape = (value) => {
     const text = String(value ?? '');
     // Prefix formula-leading values so opening this CSV in spreadsheet software won't execute them.
     const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
     return `"${safe.replace(/"/g, '""')}"`;
   };
-  const csv = ['Name,Role,Joined at,Left at', ...rows.map((r) => [r.display_name, r.role, r.joined_at, r.left_at || 'Still in class'].map(escape).join(','))].join('\r\n');
+  const csv = ['Name,Role,Joined at,Left at', ...attendance.map((r) => [r.displayName, r.role, r.joinedAt, r.leftAt || 'Still in class'].map(escape).join(','))].join('\r\n');
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', `attachment; filename="attendance-${code}.csv"`);
+  res.setHeader('Content-Disposition', `attachment; filename="attendance-${attendanceCode}.csv"`);
   res.send(csv);
 });
 
-app.get('/api/rooms/:code/attendance', requireTeacher, (req, res) => {
-  const code = normalizeCode(req.params.code);
-  const room = db.prepare('SELECT id FROM classrooms WHERE code=? AND host_user_id=?').get(code, req.teacher.userId);
-  if (!room) return res.status(404).json({ error: 'Classroom not found.' });
-  const attendance = db.prepare('SELECT display_name AS displayName, role, MIN(joined_at) AS joinedAt, CASE WHEN SUM(left_at IS NULL)>0 THEN NULL ELSE MAX(left_at) END AS leftAt FROM attendance WHERE classroom_code=? GROUP BY participant_key ORDER BY joinedAt DESC').all(code);
-  res.json({ attendance });
+app.get('/api/rooms/:code/attendance', requireTeacher, classroomAttendance, (_req, res) => {
+  res.json({ attendance: res.locals.attendance });
 });
 
 app.delete('/api/rooms/:code', requireTeacher, (req, res) => {
@@ -682,18 +718,26 @@ app.get('/api/notes', requireActiveSession, (req, res) => {
 });
 app.post('/api/notes', requireActiveSession, (req, res) => {
   const id = String(req.body?.id || '');
+  const draftId = String(req.body?.draftId || '');
   const title = String(req.body?.title || 'Class notes').trim().slice(0, 120) || 'Class notes';
   const content = String(req.body?.content || '').slice(0, 100000);
+  const ownerKey = req.session.ownerKey;
+  const getNote = db.prepare('SELECT id, classroom_code AS classroomCode, title, content, updated_at AS updatedAt FROM notes WHERE id=? AND owner_key=?');
   if (id) {
-    const result = db.prepare('UPDATE notes SET title=?, content=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND owner_key=?').run(title, content, id, req.session.ownerKey);
+    const result = db.prepare('UPDATE notes SET title=?, content=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND owner_key=?').run(title, content, id, ownerKey);
     if (!result.changes) return res.status(404).json({ error: 'Note not found.' });
-    const note = db.prepare('SELECT id, classroom_code AS classroomCode, title, content, updated_at AS updatedAt FROM notes WHERE id=?').get(id);
-    return res.json({ note });
+    return res.json({ note: getNote.get(id, ownerKey) });
   }
-  const newId = crypto.randomUUID();
-  db.prepare('INSERT INTO notes (id, owner_key, classroom_code, title, content) VALUES (?, ?, ?, ?, ?)')
-    .run(newId, req.session.ownerKey, req.session.roomCode, title, content);
-  res.status(201).json({ note: db.prepare('SELECT id, classroom_code AS classroomCode, title, content, updated_at AS updatedAt FROM notes WHERE id=?').get(newId) });
+  if (draftId && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(draftId)) {
+    return res.status(400).json({ error: 'Invalid note draft.' });
+  }
+  const newId = draftId || crypto.randomUUID();
+  // Retrying a draft after a lost response updates the original note.
+  const saved = db.prepare(`INSERT INTO notes (id, owner_key, classroom_code, title, content) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET title=excluded.title, content=excluded.content, updated_at=CURRENT_TIMESTAMP
+    WHERE notes.owner_key=excluded.owner_key`).run(newId, ownerKey, req.session.roomCode, title, content);
+  if (!saved.changes) return res.status(409).json({ error: 'Could not save this draft. Copy your changes into a new note.' });
+  res.status(201).json({ note: getNote.get(newId, ownerKey) });
 });
 app.delete('/api/notes/:id', requireActiveSession, (req, res) => {
   const result = db.prepare('DELETE FROM notes WHERE id=? AND owner_key=?').run(req.params.id, req.session.ownerKey);
@@ -792,7 +836,9 @@ io.on('connection', (socket) => {
   const session = socket.data.session;
   const code = normalizeCode(session.roomCode);
   const attendanceId = crypto.randomUUID();
-  socket.data.attendanceId = attendanceId;
+  // Each socket has its own interval, while the room-scoped ID survives a fresh join.
+  const attendee = session.companionAttendance || session;
+  const attendanceParticipantId = attendee.participantId || attendanceIdFor(code, session.ownerKey);
   socket.join(code);
   if (session.role === 'teacher') {
     const classroom = db.prepare('SELECT title FROM classrooms WHERE code=?').get(code);
@@ -800,7 +846,7 @@ io.on('connection', (socket) => {
   }
   clearEmptyRoomTimer(code);
   db.prepare('INSERT INTO attendance (id, classroom_code, participant_key, display_name, role) VALUES (?, ?, ?, ?, ?)')
-    .run(attendanceId, code, session.sessionId, session.displayName, session.role);
+    .run(attendanceId, code, attendanceParticipantId, attendee.displayName, attendee.role);
 
   const existing = io.sockets.adapter.rooms.get(code) || new Set();
   const participants = [...existing].map((socketId) => {

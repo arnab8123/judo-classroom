@@ -1,3 +1,10 @@
 <resources>
     <string name="app_name">Judo</string>
+    <string name="classroom_unavailable">Couldn’t load Judo</string>
+    <string name="classroom_retry_hint">Check your connection and try again.</string>
+    <string name="classroom_retry">Try again</string>
+    <string name="open_invite_title">Open a different class?</string>
+    <string name="open_invite_message">You’ll leave your current class to open this invitation.</string>
+    <string name="stay_in_class">Stay in class</string>
+    <string name="open_invite">Open invitation</string>
 </resources>

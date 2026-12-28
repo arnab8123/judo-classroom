@@ -257,7 +257,14 @@ npm run check
 npm test
 ```
 
-The build type-checks and bundles the frontend, performs Node syntax checks for the backend, and runs the dependency-free file-signature tests. These checks do not verify actual media connectivity, browser permissions, or network traversal.
+The build type-checks and bundles the frontend, checks backend syntax, and runs the file-signature tests. To run the Chromium browser tests with the local LiveKit service listening on port 7880:
+
+```bash
+npx playwright install chromium
+npm run test:e2e
+```
+
+Playwright starts separate frontend and API processes with a temporary SQLite database. The suite covers invites, mobile chat, attendance after rejoining, keyboard navigation, and note recovery. GitHub Actions runs the build and browser tests on pushes and pull requests.
 
 ## Troubleshooting
 
